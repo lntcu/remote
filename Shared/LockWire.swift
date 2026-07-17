@@ -9,7 +9,18 @@ enum LockWire {
         case pairResponse
         case lock
         case lockResponse
+        case trackpadStart
+        case trackpadEvent
+        case trackpadStop
+        case trackpadResponse
         case error
+    }
+
+    enum TrackpadAction: String, Codable {
+        case move
+        case scroll
+        case leftClick
+        case rightClick
     }
 
     struct Message: Codable {
@@ -22,6 +33,9 @@ enum LockWire {
         var signature: String?
         var ok: Bool?
         var text: String?
+        var trackpadAction: TrackpadAction? = nil
+        var deltaX: Int? = nil
+        var deltaY: Int? = nil
     }
 
     struct PairedMac: Codable, Identifiable, Hashable {
@@ -59,6 +73,18 @@ enum LockWire {
 
     static func lockPayload(nonce: String) -> String {
         "lock:\(nonce)"
+    }
+
+    static func trackpadStartPayload(nonce: String) -> String {
+        "trackpad-start:\(nonce)"
+    }
+
+    static func trackpadPayload(action: TrackpadAction, deltaX: Int, deltaY: Int, nonce: String) -> String {
+        "trackpad:\(action.rawValue):\(deltaX):\(deltaY):\(nonce)"
+    }
+
+    static func trackpadStopPayload(nonce: String) -> String {
+        "trackpad-stop:\(nonce)"
     }
 
     static func makePairingCode() -> String {

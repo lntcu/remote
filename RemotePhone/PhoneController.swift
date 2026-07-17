@@ -18,9 +18,13 @@ final class PhoneController: ObservableObject {
     @Published private(set) var status = "Open the Mac helper, then keep both devices on the same Wi-Fi network."
     @Published private(set) var isBrowsing = false
     @Published private(set) var isBusy = false
+    @Published private(set) var isTrackpadConnecting = false
+    @Published private(set) var isTrackpadConnected = false
+    @Published private(set) var trackpadStatus = "Connect to a paired Mac to begin."
 
     private var browser: NWBrowser?
     private var activeClient: OneShotClient?
+    private var trackpadClient: TrackpadClient?
     private var pairedMacs: [String: LockWire.PairedMac] = [:]
     private let pairedMacsKey = "pairedMacs"
     private let deviceIDKey = "phoneDeviceID"
@@ -159,6 +163,134 @@ final class PhoneController: ObservableObject {
         }
     }
 
+    func startTrackpad() async {
+        guard !isTrackpadConnected, !isTrackpadConnecting else { return }
+        guard let mac = selectedMac else {
+            trackpadStatus = "Select a Mac first."
+            return
+        }
+        guard let pairedMac = pairedMacs[mac.serviceName] else {
+            trackpadStatus = "Pair with \(mac.name) first."
+            return
+        }
+
+        isTrackpadConnecting = true
+        trackpadStatus = "Connecting to \(mac.name)..."
+
+        let client = TrackpadClient(endpoint: mac.endpoint)
+        trackpadClient = client
+
+        do {
+            try await connectTrackpadClient(client)
+            guard trackpadClient === client else { return }
+
+            let nonce = UUID().uuidString
+            let request = LockWire.Message(
+                type: .trackpadStart,
+                deviceID: deviceID,
+                deviceName: UIDevice.current.name,
+                code: nil,
+                secret: nil,
+                nonce: nonce,
+                signature: LockWire.signature(for: LockWire.trackpadStartPayload(nonce: nonce), secret: pairedMac.secret),
+                ok: nil,
+                text: nil
+            )
+            let response = try await sendTrackpadRequest(request, using: client)
+            guard response.ok == true else {
+                throw TrackpadError.rejected(response.text ?? "The Mac rejected trackpad control.")
+            }
+
+            isTrackpadConnected = true
+            trackpadStatus = "Connected to \(mac.name)."
+        } catch {
+            if trackpadClient === client {
+                trackpadClient = nil
+            }
+            client.cancel()
+            isTrackpadConnected = false
+            trackpadStatus = "Trackpad unavailable: \(error.localizedDescription)"
+        }
+
+        isTrackpadConnecting = false
+    }
+
+    func stopTrackpad() {
+        guard let client = trackpadClient else {
+            isTrackpadConnecting = false
+            isTrackpadConnected = false
+            return
+        }
+
+        trackpadClient = nil
+        isTrackpadConnecting = false
+        isTrackpadConnected = false
+        trackpadStatus = "Trackpad disconnected."
+
+        guard let mac = selectedMac, let pairedMac = pairedMacs[mac.serviceName] else {
+            client.cancel()
+            return
+        }
+
+        let nonce = UUID().uuidString
+        let request = LockWire.Message(
+            type: .trackpadStop,
+            deviceID: deviceID,
+            deviceName: UIDevice.current.name,
+            code: nil,
+            secret: nil,
+            nonce: nonce,
+            signature: LockWire.signature(for: LockWire.trackpadStopPayload(nonce: nonce), secret: pairedMac.secret),
+            ok: nil,
+            text: nil
+        )
+        client.send(request) { _ in
+            client.cancel()
+        }
+    }
+
+    func sendTrackpadEvent(_ action: LockWire.TrackpadAction, deltaX: Int = 0, deltaY: Int = 0) {
+        guard isTrackpadConnected,
+              let client = trackpadClient,
+              let mac = selectedMac,
+              let pairedMac = pairedMacs[mac.serviceName] else {
+            return
+        }
+
+        let limitedX = min(max(deltaX, -250), 250)
+        let limitedY = min(max(deltaY, -250), 250)
+        let nonce = UUID().uuidString
+        let payload = LockWire.trackpadPayload(action: action, deltaX: limitedX, deltaY: limitedY, nonce: nonce)
+        let request = LockWire.Message(
+            type: .trackpadEvent,
+            deviceID: deviceID,
+            deviceName: UIDevice.current.name,
+            code: nil,
+            secret: nil,
+            nonce: nonce,
+            signature: LockWire.signature(for: payload, secret: pairedMac.secret),
+            ok: nil,
+            text: nil,
+            trackpadAction: action,
+            deltaX: limitedX,
+            deltaY: limitedY
+        )
+
+        client.send(request) { [weak self, weak client] result in
+            guard let self, self.trackpadClient === client else { return }
+            switch result {
+            case .success(let response) where response.ok == true:
+                break
+            case .success(let response):
+                self.trackpadStatus = response.text ?? "The Mac rejected a trackpad command."
+            case .failure(let error):
+                self.trackpadStatus = "Trackpad disconnected: \(error.localizedDescription)"
+                self.trackpadClient = nil
+                self.isTrackpadConnected = false
+            }
+        }
+    }
+
     private func update(results: Set<NWBrowser.Result>) {
         let macs = results.compactMap { result -> DiscoveredMac? in
             guard case let .service(name, type, domain, interface) = result.endpoint else {
@@ -196,6 +328,22 @@ final class PhoneController: ObservableObject {
         }
     }
 
+    private func connectTrackpadClient(_ client: TrackpadClient) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            client.connect { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
+    private func sendTrackpadRequest(_ message: LockWire.Message, using client: TrackpadClient) async throws -> LockWire.Message {
+        try await withCheckedThrowingContinuation { continuation in
+            client.send(message) { result in
+                continuation.resume(with: result)
+            }
+        }
+    }
+
     private func loadPairings() {
         guard let data = UserDefaults.standard.data(forKey: pairedMacsKey),
               let pairings = try? JSONDecoder().decode([String: LockWire.PairedMac].self, from: data) else {
@@ -216,6 +364,194 @@ final class PhoneController: ObservableObject {
         let newID = UUID().uuidString
         UserDefaults.standard.set(newID, forKey: key)
         return newID
+    }
+}
+
+private enum TrackpadError: LocalizedError {
+    case rejected(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .rejected(let message): message
+        }
+    }
+}
+
+private final class TrackpadClient {
+    private struct PendingRequest {
+        let message: LockWire.Message
+        let completion: (Result<LockWire.Message, Error>) -> Void
+    }
+
+    private let endpoint: NWEndpoint
+    private var connection: NWConnection?
+    private var connectCompletion: ((Result<Void, Error>) -> Void)?
+    private var pendingRequests: [PendingRequest] = []
+    private var currentRequest: PendingRequest?
+    private var buffer = Data()
+    private var connectTimeout: DispatchWorkItem?
+    private var responseTimeout: DispatchWorkItem?
+    private var isReady = false
+    private var isCancelled = false
+
+    init(endpoint: NWEndpoint) {
+        self.endpoint = endpoint
+    }
+
+    func connect(completion: @escaping (Result<Void, Error>) -> Void) {
+        guard connection == nil else {
+            completion(isReady ? .success(()) : .failure(URLError(.cannotConnectToHost)))
+            return
+        }
+
+        connectCompletion = completion
+        let connection = NWConnection(to: endpoint, using: .tcp)
+        self.connection = connection
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                self?.connectionDidBecomeReady()
+            case .failed(let error):
+                self?.failAll(with: error)
+            case .cancelled:
+                self?.failAll(with: URLError(.cancelled))
+            default:
+                break
+            }
+        }
+
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.failAll(with: URLError(.timedOut))
+        }
+        connectTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeout)
+        connection.start(queue: .main)
+    }
+
+    func send(_ message: LockWire.Message, completion: @escaping (Result<LockWire.Message, Error>) -> Void) {
+        guard isReady, !isCancelled else {
+            completion(.failure(URLError(.notConnectedToInternet)))
+            return
+        }
+        pendingRequests.append(PendingRequest(message: message, completion: completion))
+        sendNextIfNeeded()
+    }
+
+    func cancel() {
+        guard !isCancelled else { return }
+        isCancelled = true
+        connectTimeout?.cancel()
+        connectTimeout = nil
+        responseTimeout?.cancel()
+        responseTimeout = nil
+        connection?.cancel()
+        connection = nil
+        let connectCompletion = connectCompletion
+        self.connectCompletion = nil
+        connectCompletion?(.failure(URLError(.cancelled)))
+        failPendingRequests(with: URLError(.cancelled))
+    }
+
+    private func connectionDidBecomeReady() {
+        guard !isCancelled else { return }
+        isReady = true
+        connectTimeout?.cancel()
+        connectTimeout = nil
+        let completion = connectCompletion
+        connectCompletion = nil
+        completion?(.success(()))
+    }
+
+    private func sendNextIfNeeded() {
+        guard currentRequest == nil, !pendingRequests.isEmpty, let connection else { return }
+        let request = pendingRequests.removeFirst()
+        currentRequest = request
+
+        do {
+            let data = try LockWire.encodeLine(request.message)
+            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+                if let error {
+                    self?.failAll(with: error)
+                } else {
+                    self?.startResponseTimeout()
+                    self?.receiveResponse()
+                }
+            })
+        } catch {
+            finishCurrent(.failure(error))
+        }
+    }
+
+    private func receiveResponse() {
+        if let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer.prefix(through: newlineIndex))
+            buffer.removeSubrange(...newlineIndex)
+            do {
+                finishCurrent(.success(try LockWire.decodeLine(line)))
+            } catch {
+                finishCurrent(.failure(error))
+            }
+            return
+        }
+
+        connection?.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, isComplete, error in
+            guard let self else { return }
+            if let error {
+                self.failAll(with: error)
+                return
+            }
+            if let data {
+                self.buffer.append(data)
+            }
+            if isComplete && self.buffer.isEmpty {
+                self.failAll(with: URLError(.networkConnectionLost))
+            } else {
+                self.receiveResponse()
+            }
+        }
+    }
+
+    private func startResponseTimeout() {
+        responseTimeout?.cancel()
+        let timeout = DispatchWorkItem { [weak self] in
+            self?.failAll(with: URLError(.timedOut))
+        }
+        responseTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: timeout)
+    }
+
+    private func finishCurrent(_ result: Result<LockWire.Message, Error>) {
+        responseTimeout?.cancel()
+        responseTimeout = nil
+        let completion = currentRequest?.completion
+        currentRequest = nil
+        completion?(result)
+        sendNextIfNeeded()
+    }
+
+    private func failAll(with error: Error) {
+        guard !isCancelled || connectCompletion != nil || currentRequest != nil || !pendingRequests.isEmpty else { return }
+        isReady = false
+        connectTimeout?.cancel()
+        connectTimeout = nil
+        responseTimeout?.cancel()
+        responseTimeout = nil
+        connection?.cancel()
+        connection = nil
+
+        let connectCompletion = connectCompletion
+        self.connectCompletion = nil
+        connectCompletion?(.failure(error))
+        failPendingRequests(with: error)
+    }
+
+    private func failPendingRequests(with error: Error) {
+        let currentCompletion = currentRequest?.completion
+        currentRequest = nil
+        let pending = pendingRequests
+        pendingRequests.removeAll()
+        currentCompletion?(.failure(error))
+        pending.forEach { $0.completion(.failure(error)) }
     }
 }
 

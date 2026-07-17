@@ -114,6 +114,12 @@ final class HelperServer: ObservableObject {
             handlePair(message, reply: reply)
         case .lock:
             handleLock(message, reply: reply)
+        case .trackpadStart:
+            handleTrackpadStart(message, reply: reply)
+        case .trackpadEvent:
+            handleTrackpadEvent(message, reply: reply)
+        case .trackpadStop:
+            handleTrackpadStop(message, reply: reply)
         default:
             reply(LockWire.Message(type: .error, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Unsupported request."))
         }
@@ -203,6 +209,155 @@ final class HelperServer: ObservableObject {
         keyUp.post(tap: .cghidEventTap)
     }
 
+    private func handleTrackpadStart(_ message: LockWire.Message, reply: @escaping (LockWire.Message) -> Void) {
+        guard let nonce = message.nonce else {
+            rejectTrackpad("Invalid trackpad request.", reply: reply)
+            return
+        }
+        guard let phone = authenticateTrackpad(message, payload: LockWire.trackpadStartPayload(nonce: nonce), reply: reply) else {
+            return
+        }
+
+        refreshAccessibilityPermission()
+        guard hasAccessibilityPermission else {
+            requestAccessibilityPermission()
+            rejectTrackpad(
+                "Allow Mac Lock Helper in System Settings > Privacy & Security > Accessibility, then try again.",
+                reply: reply
+            )
+            return
+        }
+
+        status = "Trackpad connected from \(phone.deviceName)."
+        reply(trackpadResponse(ok: true, text: "Trackpad connected."))
+    }
+
+    private func handleTrackpadEvent(_ message: LockWire.Message, reply: @escaping (LockWire.Message) -> Void) {
+        guard let nonce = message.nonce,
+              let action = message.trackpadAction else {
+            rejectTrackpad("Invalid trackpad command.", reply: reply)
+            return
+        }
+
+        let deltaX = min(max(message.deltaX ?? 0, -250), 250)
+        let deltaY = min(max(message.deltaY ?? 0, -250), 250)
+        let payload = LockWire.trackpadPayload(action: action, deltaX: deltaX, deltaY: deltaY, nonce: nonce)
+        guard authenticateTrackpad(message, payload: payload, reply: reply) != nil else {
+            return
+        }
+
+        refreshAccessibilityPermission()
+        guard hasAccessibilityPermission else {
+            rejectTrackpad("Accessibility permission was removed from Mac Lock Helper.", reply: reply)
+            return
+        }
+
+        guard postTrackpadEvent(action: action, deltaX: deltaX, deltaY: deltaY) else {
+            rejectTrackpad("Could not create a pointer event.", reply: reply)
+            return
+        }
+        reply(trackpadResponse(ok: true))
+    }
+
+    private func handleTrackpadStop(_ message: LockWire.Message, reply: @escaping (LockWire.Message) -> Void) {
+        guard let nonce = message.nonce,
+              let phone = authenticateTrackpad(message, payload: LockWire.trackpadStopPayload(nonce: nonce), reply: reply) else {
+            return
+        }
+        status = "Trackpad disconnected from \(phone.deviceName)."
+        reply(trackpadResponse(ok: true, text: "Trackpad disconnected."))
+    }
+
+    private func authenticateTrackpad(
+        _ message: LockWire.Message,
+        payload: String,
+        reply: @escaping (LockWire.Message) -> Void
+    ) -> StoredPhone? {
+        guard let deviceID = cleanDeviceID(message.deviceID), let phone = pairings[deviceID] else {
+            rejectTrackpad("This phone is not paired.", reply: reply)
+            return nil
+        }
+        guard let nonce = message.nonce,
+              let signature = message.signature,
+              !usedNonces.contains(nonce),
+              signature == LockWire.signature(for: payload, secret: phone.secret) else {
+            rejectTrackpad("Trackpad authentication failed.", reply: reply)
+            return nil
+        }
+
+        usedNonces.insert(nonce)
+        trimUsedNoncesIfNeeded()
+        return phone
+    }
+
+    private func postTrackpadEvent(action: LockWire.TrackpadAction, deltaX: Int, deltaY: Int) -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let location = CGEvent(source: nil)?.location else {
+            return false
+        }
+
+        switch action {
+        case .move:
+            let destination = CGPoint(x: location.x + CGFloat(deltaX), y: location.y + CGFloat(deltaY))
+            guard let event = CGEvent(
+                mouseEventSource: source,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: destination,
+                mouseButton: .left
+            ) else { return false }
+            event.post(tap: .cghidEventTap)
+
+        case .scroll:
+            guard let event = CGEvent(
+                scrollWheelEvent2Source: source,
+                units: .pixel,
+                wheelCount: 2,
+                wheel1: Int32(clamping: deltaY),
+                wheel2: Int32(clamping: deltaX),
+                wheel3: 0
+            ) else { return false }
+            event.post(tap: .cghidEventTap)
+
+        case .leftClick:
+            guard postClick(source: source, location: location, button: .left) else { return false }
+
+        case .rightClick:
+            guard postClick(source: source, location: location, button: .right) else { return false }
+        }
+        return true
+    }
+
+    private func postClick(source: CGEventSource, location: CGPoint, button: CGMouseButton) -> Bool {
+        let downType: CGEventType = button == .left ? .leftMouseDown : .rightMouseDown
+        let upType: CGEventType = button == .left ? .leftMouseUp : .rightMouseUp
+        guard let down = CGEvent(mouseEventSource: source, mouseType: downType, mouseCursorPosition: location, mouseButton: button),
+              let up = CGEvent(mouseEventSource: source, mouseType: upType, mouseCursorPosition: location, mouseButton: button) else {
+            return false
+        }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func rejectTrackpad(_ text: String, reply: @escaping (LockWire.Message) -> Void) {
+        status = text
+        reply(trackpadResponse(ok: false, text: text))
+    }
+
+    private func trackpadResponse(ok: Bool, text: String? = nil) -> LockWire.Message {
+        LockWire.Message(
+            type: .trackpadResponse,
+            deviceID: nil,
+            deviceName: nil,
+            code: nil,
+            secret: nil,
+            nonce: nil,
+            signature: nil,
+            ok: ok,
+            text: text
+        )
+    }
+
     private func cleanDeviceName(_ name: String?) -> String {
         let trimmed = (name ?? "Unknown iPhone").trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "Unknown iPhone" : trimmed
@@ -254,11 +409,7 @@ private final class HelperSession {
     }
 
     func start() {
-        let timeoutWorkItem = DispatchWorkItem { [weak self] in
-            self?.finish()
-        }
-        self.timeoutWorkItem = timeoutWorkItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: timeoutWorkItem)
+        resetInactivityTimeout()
         connection.start(queue: .main)
         receive()
     }
@@ -276,18 +427,8 @@ private final class HelperSession {
             }
             if let data {
                 self.buffer.append(data)
-                if let newlineIndex = self.buffer.firstIndex(of: 0x0A) {
-                    let line = Data(self.buffer.prefix(through: newlineIndex))
-                    do {
-                        let message = try LockWire.decodeLine(line)
-                        self.handler(message) { response in
-                            self.send(response)
-                        }
-                    } catch {
-                        self.send(LockWire.Message(type: .error, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Malformed request."))
-                    }
-                    return
-                }
+                self.resetInactivityTimeout()
+                self.processBufferedMessages()
             }
             if isComplete {
                 self.finish()
@@ -297,15 +438,43 @@ private final class HelperSession {
         }
     }
 
+    private func processBufferedMessages() {
+        while let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let line = Data(buffer.prefix(through: newlineIndex))
+            buffer.removeSubrange(...newlineIndex)
+            do {
+                let message = try LockWire.decodeLine(line)
+                handler(message) { [weak self] response in
+                    self?.send(response)
+                }
+            } catch {
+                send(LockWire.Message(type: .error, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Malformed request."))
+            }
+        }
+    }
+
     private func send(_ response: LockWire.Message) {
         do {
             let data = try LockWire.encodeLine(response)
-            connection.send(content: data, completion: .contentProcessed { [weak self] _ in
-                self?.finish()
+            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    self?.finish()
+                } else {
+                    self?.resetInactivityTimeout()
+                }
             })
         } catch {
             finish()
         }
+    }
+
+    private func resetInactivityTimeout() {
+        timeoutWorkItem?.cancel()
+        let timeoutWorkItem = DispatchWorkItem { [weak self] in
+            self?.finish()
+        }
+        self.timeoutWorkItem = timeoutWorkItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 300, execute: timeoutWorkItem)
     }
 
     private func finish() {

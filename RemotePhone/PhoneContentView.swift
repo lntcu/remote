@@ -45,6 +45,12 @@ struct PhoneContentView: View {
                         }
 
                         if controller.isPaired(selectedMac) {
+                            NavigationLink {
+                                TrackpadContentView(controller: controller, macName: selectedMac.name)
+                            } label: {
+                                Label("Use as Trackpad", systemImage: "rectangle.and.hand.point.up.left.fill")
+                            }
+
                             Button(role: .destructive) {
                                 Task { await controller.lockSelectedMac() }
                             } label: {
@@ -71,7 +77,7 @@ struct PhoneContentView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Remote Lock")
+            .navigationTitle("Remote Mac")
             .toolbar {
                 Button {
                     controller.restartBrowsing()
