@@ -7,6 +7,8 @@ enum LockWire {
     enum MessageType: String, Codable {
         case pair
         case pairResponse
+        case unpair
+        case unpairResponse
         case lock
         case lockResponse
         case trackpadStart
@@ -36,6 +38,7 @@ enum LockWire {
         var trackpadAction: TrackpadAction? = nil
         var deltaX: Int? = nil
         var deltaY: Int? = nil
+        var authenticationRequired: Bool? = nil
     }
 
     struct PairedMac: Codable, Identifiable, Hashable {
@@ -73,6 +76,10 @@ enum LockWire {
 
     static func lockPayload(nonce: String) -> String {
         "lock:\(nonce)"
+    }
+
+    static func unpairPayload(nonce: String) -> String {
+        "unpair:\(nonce)"
     }
 
     static func trackpadStartPayload(nonce: String) -> String {

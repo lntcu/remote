@@ -112,6 +112,8 @@ final class HelperServer: ObservableObject {
         switch message.type {
         case .pair:
             handlePair(message, reply: reply)
+        case .unpair:
+            handleUnpair(message, reply: reply)
         case .lock:
             handleLock(message, reply: reply)
         case .trackpadStart:
@@ -147,11 +149,33 @@ final class HelperServer: ObservableObject {
         reply(LockWire.Message(type: .pairResponse, deviceID: nil, deviceName: nil, code: nil, secret: secret, nonce: nil, signature: nil, ok: true, text: "Paired."))
     }
 
+    private func handleUnpair(_ message: LockWire.Message, reply: @escaping (LockWire.Message) -> Void) {
+        let deviceName = cleanDeviceName(message.deviceName)
+        guard let deviceID = cleanDeviceID(message.deviceID), let storedPhone = pairings[deviceID] else {
+            reply(LockWire.Message(type: .unpairResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: true, text: "Already unpaired."))
+            return
+        }
+        guard let nonce = message.nonce,
+              let signature = message.signature,
+              !usedNonces.contains(nonce),
+              signature == LockWire.signature(for: LockWire.unpairPayload(nonce: nonce), secret: storedPhone.secret) else {
+            status = "Rejected unauthenticated unpair request from \(deviceName)."
+            reply(LockWire.Message(type: .unpairResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Authentication failed.", authenticationRequired: true))
+            return
+        }
+
+        usedNonces.insert(nonce)
+        pairings.removeValue(forKey: deviceID)
+        savePairings()
+        status = "Unpaired from \(storedPhone.deviceName)."
+        reply(LockWire.Message(type: .unpairResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: true, text: "Unpaired."))
+    }
+
     private func handleLock(_ message: LockWire.Message, reply: @escaping (LockWire.Message) -> Void) {
         let deviceName = cleanDeviceName(message.deviceName)
         guard let deviceID = cleanDeviceID(message.deviceID), let storedPhone = pairings[deviceID] else {
             status = "Rejected lock command from unpaired device \(deviceName)."
-            reply(LockWire.Message(type: .lockResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "This phone is not paired."))
+            reply(LockWire.Message(type: .lockResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "This phone is not paired.", authenticationRequired: true))
             return
         }
 
@@ -164,7 +188,7 @@ final class HelperServer: ObservableObject {
         let expectedSignature = LockWire.signature(for: LockWire.lockPayload(nonce: nonce), secret: storedPhone.secret)
         guard signature == expectedSignature else {
             status = "Rejected unauthenticated lock command from \(deviceName)."
-            reply(LockWire.Message(type: .lockResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Authentication failed."))
+            reply(LockWire.Message(type: .lockResponse, deviceID: nil, deviceName: nil, code: nil, secret: nil, nonce: nil, signature: nil, ok: false, text: "Authentication failed.", authenticationRequired: true))
             return
         }
 
@@ -274,14 +298,14 @@ final class HelperServer: ObservableObject {
         reply: @escaping (LockWire.Message) -> Void
     ) -> StoredPhone? {
         guard let deviceID = cleanDeviceID(message.deviceID), let phone = pairings[deviceID] else {
-            rejectTrackpad("This phone is not paired.", reply: reply)
+            rejectTrackpad("This phone is not paired.", authenticationRequired: true, reply: reply)
             return nil
         }
         guard let nonce = message.nonce,
               let signature = message.signature,
               !usedNonces.contains(nonce),
               signature == LockWire.signature(for: payload, secret: phone.secret) else {
-            rejectTrackpad("Trackpad authentication failed.", reply: reply)
+            rejectTrackpad("Trackpad authentication failed.", authenticationRequired: true, reply: reply)
             return nil
         }
 
@@ -339,12 +363,20 @@ final class HelperServer: ObservableObject {
         return true
     }
 
-    private func rejectTrackpad(_ text: String, reply: @escaping (LockWire.Message) -> Void) {
+    private func rejectTrackpad(
+        _ text: String,
+        authenticationRequired: Bool = false,
+        reply: @escaping (LockWire.Message) -> Void
+    ) {
         status = text
-        reply(trackpadResponse(ok: false, text: text))
+        reply(trackpadResponse(ok: false, text: text, authenticationRequired: authenticationRequired))
     }
 
-    private func trackpadResponse(ok: Bool, text: String? = nil) -> LockWire.Message {
+    private func trackpadResponse(
+        ok: Bool,
+        text: String? = nil,
+        authenticationRequired: Bool = false
+    ) -> LockWire.Message {
         LockWire.Message(
             type: .trackpadResponse,
             deviceID: nil,
@@ -354,7 +386,8 @@ final class HelperServer: ObservableObject {
             nonce: nil,
             signature: nil,
             ok: ok,
-            text: text
+            text: text,
+            authenticationRequired: authenticationRequired
         )
     }
 

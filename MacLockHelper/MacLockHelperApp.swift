@@ -7,7 +7,7 @@ struct MacLockHelperApp: App {
     var body: some Scene {
         WindowGroup {
             HelperContentView(server: server)
-                .frame(minWidth: 420, minHeight: 360)
+                .frame(minWidth: 460, minHeight: 480)
         }
     }
 }

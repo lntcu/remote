@@ -12,6 +12,8 @@ Remote Mac is a local-only iPhone and macOS helper pair. The iPhone app discover
 6. Select the Mac and enter the six-digit code shown by the helper.
 7. Tap `Lock Mac`, or open `Use as Trackpad` for pointer movement, tap-to-click, two-finger scrolling, and two-finger right-click.
 
+Use `Unpair Mac` in the iPhone controls to remove a saved pairing. If the helper rejects an outdated credential, the iPhone automatically returns that Mac to the pairing-code flow so it can be paired again.
+
 For a physical iPhone, select your development team in Xcode's Signing & Capabilities settings. The current project keeps deployment targets at `27.0` to match the requested iOS/macOS 27 setup; this machine has iOS/macOS SDK `26.5`, so local command-line validation may require lowering those targets or installing the iOS/macOS 27 SDK.
 
 ## Security model

@@ -21,9 +21,11 @@ final class PhoneController: ObservableObject {
     @Published private(set) var isTrackpadConnecting = false
     @Published private(set) var isTrackpadConnected = false
     @Published private(set) var trackpadStatus = "Connect to a paired Mac to begin."
+    @Published private(set) var reauthenticationMacID: String?
 
     private var browser: NWBrowser?
     private var activeClient: OneShotClient?
+    private var backgroundClients: [UUID: OneShotClient] = [:]
     private var trackpadClient: TrackpadClient?
     private var pairedMacs: [String: LockWire.PairedMac] = [:]
     private let pairedMacsKey = "pairedMacs"
@@ -85,10 +87,42 @@ final class PhoneController: ObservableObject {
         pairedMacs[mac.serviceName] != nil
     }
 
+    func isReauthenticationRequired(_ mac: DiscoveredMac) -> Bool {
+        reauthenticationMacID == mac.serviceName
+    }
+
+    func unpair(_ mac: DiscoveredMac) {
+        guard let pairedMac = pairedMacs.removeValue(forKey: mac.serviceName) else { return }
+        savePairings()
+        if reauthenticationMacID == mac.serviceName {
+            reauthenticationMacID = nil
+        }
+        status = "Unpaired from \(mac.name). Enter its pairing code to connect again."
+
+        let nonce = UUID().uuidString
+        let request = LockWire.Message(
+            type: .unpair,
+            deviceID: deviceID,
+            deviceName: UIDevice.current.name,
+            code: nil,
+            secret: nil,
+            nonce: nonce,
+            signature: LockWire.signature(for: LockWire.unpairPayload(nonce: nonce), secret: pairedMac.secret),
+            ok: nil,
+            text: nil
+        )
+        let requestID = UUID()
+        let client = OneShotClient(endpoint: mac.endpoint)
+        backgroundClients[requestID] = client
+        client.send(request) { [weak self] _ in
+            self?.backgroundClients.removeValue(forKey: requestID)
+        }
+    }
+
     func pairSelectedMac(code: String) async {
         guard let mac = selectedMac else { return }
         let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard normalizedCode.count >= 6 else {
+        guard normalizedCode.count == 6, normalizedCode.allSatisfy(\.isNumber) else {
             status = "Enter the six-digit pairing code shown on the Mac."
             return
         }
@@ -123,6 +157,9 @@ final class PhoneController: ObservableObject {
                 pairedAt: Date()
             )
             savePairings()
+            if reauthenticationMacID == mac.serviceName {
+                reauthenticationMacID = nil
+            }
             status = "Paired with \(mac.name)."
         } catch {
             status = "Pairing failed: \(error.localizedDescription)"
@@ -157,6 +194,9 @@ final class PhoneController: ObservableObject {
 
         do {
             let response = try await send(request, to: mac.endpoint)
+            if handleAuthenticationFailure(response, for: mac) {
+                return
+            }
             status = response.text ?? (response.ok == true ? "Lock command sent." : "Lock command rejected.")
         } catch {
             status = "Lock failed: \(error.localizedDescription)"
@@ -197,6 +237,9 @@ final class PhoneController: ObservableObject {
                 text: nil
             )
             let response = try await sendTrackpadRequest(request, using: client)
+            if handleAuthenticationFailure(response, for: mac) {
+                throw TrackpadError.authenticationRequired
+            }
             guard response.ok == true else {
                 throw TrackpadError.rejected(response.text ?? "The Mac rejected trackpad control.")
             }
@@ -282,7 +325,9 @@ final class PhoneController: ObservableObject {
             case .success(let response) where response.ok == true:
                 break
             case .success(let response):
-                self.trackpadStatus = response.text ?? "The Mac rejected a trackpad command."
+                if !self.handleAuthenticationFailure(response, for: mac) {
+                    self.trackpadStatus = response.text ?? "The Mac rejected a trackpad command."
+                }
             case .failure(let error):
                 self.trackpadStatus = "Trackpad disconnected: \(error.localizedDescription)"
                 self.trackpadClient = nil
@@ -328,6 +373,18 @@ final class PhoneController: ObservableObject {
         }
     }
 
+    @discardableResult
+    private func handleAuthenticationFailure(_ response: LockWire.Message, for mac: DiscoveredMac) -> Bool {
+        guard response.authenticationRequired == true else { return false }
+        pairedMacs.removeValue(forKey: mac.serviceName)
+        savePairings()
+        reauthenticationMacID = mac.serviceName
+        isTrackpadConnected = false
+        status = "Authentication expired for \(mac.name). Enter the new pairing code shown on the Mac."
+        trackpadStatus = "Authentication expired. Pair with the Mac again."
+        return true
+    }
+
     private func connectTrackpadClient(_ client: TrackpadClient) async throws {
         try await withCheckedThrowingContinuation { continuation in
             client.connect { result in
@@ -369,10 +426,12 @@ final class PhoneController: ObservableObject {
 
 private enum TrackpadError: LocalizedError {
     case rejected(String)
+    case authenticationRequired
 
     var errorDescription: String? {
         switch self {
         case .rejected(let message): message
+        case .authenticationRequired: "Enter the new pairing code shown on the Mac."
         }
     }
 }

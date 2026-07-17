@@ -1,20 +1,21 @@
 import SwiftUI
 
 struct TrackpadContentView: View {
+    @Environment(\.dismiss) private var dismiss
     @ObservedObject var controller: PhoneController
-    let macName: String
 
     var body: some View {
-        VStack(spacing: 16) {
+        VStack(spacing: 12) {
             HStack(spacing: 8) {
-                Circle()
-                    .fill(controller.isTrackpadConnected ? Color.green : Color.orange)
-                    .frame(width: 9, height: 9)
+                Image(systemName: controller.isTrackpadConnected ? "checkmark.circle.fill" : "circle.dotted")
+                    .foregroundStyle(controller.isTrackpadConnected ? .green : .secondary)
+
                 Text(controller.trackpadStatus)
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
-                Spacer()
+
+                Spacer(minLength: 0)
             }
 
             TrackpadSurface(
@@ -34,14 +35,28 @@ struct TrackpadContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 if !controller.isTrackpadConnected {
-                    ProgressView(controller.isTrackpadConnecting ? "Connecting" : "Disconnected")
-                        .padding(16)
-                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                    ContentUnavailableView {
+                        Label(
+                            controller.isTrackpadConnecting ? "Connecting" : authenticationRequired ? "Pair Again" : "Trackpad Unavailable",
+                            systemImage: controller.isTrackpadConnecting ? "antenna.radiowaves.left.and.right" : authenticationRequired ? "key.slash" : "wifi.slash"
+                        )
+                    } description: {
+                        if authenticationRequired {
+                            Text("Enter the new pairing code shown on the Mac.")
+                        }
+                    } actions: {
+                        if authenticationRequired {
+                            Button("Enter Pairing Code") {
+                                dismiss()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
                 }
             }
             .allowsHitTesting(controller.isTrackpadConnected)
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     controller.sendTrackpadEvent(.leftClick)
                 } label: {
@@ -49,7 +64,6 @@ struct TrackpadContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!controller.isTrackpadConnected)
 
                 Button {
                     controller.sendTrackpadEvent(.rightClick)
@@ -58,12 +72,13 @@ struct TrackpadContentView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered)
-                .disabled(!controller.isTrackpadConnected)
             }
             .controlSize(.large)
+            .disabled(!controller.isTrackpadConnected)
         }
-        .padding(16)
-        .navigationTitle(macName)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+        .navigationTitle("Trackpad")
         .navigationBarTitleDisplayMode(.inline)
         .task {
             await controller.startTrackpad()
@@ -71,5 +86,10 @@ struct TrackpadContentView: View {
         .onDisappear {
             controller.stopTrackpad()
         }
+    }
+
+    private var authenticationRequired: Bool {
+        guard let mac = controller.selectedMac else { return false }
+        return controller.isReauthenticationRequired(mac)
     }
 }
