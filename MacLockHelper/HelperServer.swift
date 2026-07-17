@@ -22,6 +22,7 @@ final class HelperServer: ObservableObject {
     private var pairings: [String: StoredPhone] = [:]
     private var usedNonces = Set<String>()
     private var sessions: [UUID: HelperSession] = [:]
+    private let trackpadEventSource = CGEventSource(stateID: .hidSystemState)
 
     init() {
         loadPairings()
@@ -31,7 +32,9 @@ final class HelperServer: ObservableObject {
         guard listener == nil else { return }
 
         do {
-            let listener = try NWListener(using: .tcp)
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let listener = try NWListener(using: NWParameters(tls: nil, tcp: tcpOptions))
             let computerName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
             listener.service = NWListener.Service(name: "Mac Lock \(computerName)", type: LockWire.serviceType)
 
@@ -270,7 +273,6 @@ final class HelperServer: ObservableObject {
             return
         }
 
-        refreshAccessibilityPermission()
         guard hasAccessibilityPermission else {
             rejectTrackpad("Accessibility permission was removed from Mac Lock Helper.", reply: reply)
             return
@@ -315,7 +317,7 @@ final class HelperServer: ObservableObject {
     }
 
     private func postTrackpadEvent(action: LockWire.TrackpadAction, deltaX: Int, deltaY: Int) -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
+        guard let source = trackpadEventSource,
               let location = CGEvent(source: nil)?.location else {
             return false
         }

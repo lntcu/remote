@@ -27,10 +27,18 @@ final class PhoneController: ObservableObject {
     private var activeClient: OneShotClient?
     private var backgroundClients: [UUID: OneShotClient] = [:]
     private var trackpadClient: TrackpadClient?
+    private var pendingTrackpadEvents: [PendingTrackpadEvent] = []
+    private var isTrackpadEventInFlight = false
     private var pairedMacs: [String: LockWire.PairedMac] = [:]
     private let pairedMacsKey = "pairedMacs"
     private let deviceIDKey = "phoneDeviceID"
     private let deviceID: String
+
+    private struct PendingTrackpadEvent {
+        let action: LockWire.TrackpadAction
+        var deltaX: Int
+        var deltaY: Int
+    }
 
     init() {
         deviceID = Self.loadOrCreateDeviceID(key: deviceIDKey)
@@ -216,6 +224,7 @@ final class PhoneController: ObservableObject {
 
         isTrackpadConnecting = true
         trackpadStatus = "Connecting to \(mac.name)..."
+        resetTrackpadEventQueue()
 
         let client = TrackpadClient(endpoint: mac.endpoint)
         trackpadClient = client
@@ -259,6 +268,8 @@ final class PhoneController: ObservableObject {
     }
 
     func stopTrackpad() {
+        resetTrackpadEventQueue()
+
         guard let client = trackpadClient else {
             isTrackpadConnecting = false
             isTrackpadConnected = false
@@ -293,17 +304,43 @@ final class PhoneController: ObservableObject {
     }
 
     func sendTrackpadEvent(_ action: LockWire.TrackpadAction, deltaX: Int = 0, deltaY: Int = 0) {
-        guard isTrackpadConnected,
+        guard isTrackpadConnected else { return }
+
+        if action == .move || action == .scroll,
+           let lastIndex = pendingTrackpadEvents.indices.last,
+           pendingTrackpadEvents[lastIndex].action == action {
+            pendingTrackpadEvents[lastIndex].deltaX += deltaX
+            pendingTrackpadEvents[lastIndex].deltaY += deltaY
+        } else {
+            pendingTrackpadEvents.append(
+                PendingTrackpadEvent(action: action, deltaX: deltaX, deltaY: deltaY)
+            )
+        }
+
+        sendNextTrackpadEventIfNeeded()
+    }
+
+    private func sendNextTrackpadEventIfNeeded() {
+        guard !isTrackpadEventInFlight,
+              !pendingTrackpadEvents.isEmpty,
+              isTrackpadConnected,
               let client = trackpadClient,
               let mac = selectedMac,
               let pairedMac = pairedMacs[mac.serviceName] else {
             return
         }
 
-        let limitedX = min(max(deltaX, -250), 250)
-        let limitedY = min(max(deltaY, -250), 250)
+        var event = pendingTrackpadEvents.removeFirst()
+        let deltaX = min(max(event.deltaX, -250), 250)
+        let deltaY = min(max(event.deltaY, -250), 250)
+        event.deltaX -= deltaX
+        event.deltaY -= deltaY
+        if event.deltaX != 0 || event.deltaY != 0 {
+            pendingTrackpadEvents.insert(event, at: 0)
+        }
+
         let nonce = UUID().uuidString
-        let payload = LockWire.trackpadPayload(action: action, deltaX: limitedX, deltaY: limitedY, nonce: nonce)
+        let payload = LockWire.trackpadPayload(action: event.action, deltaX: deltaX, deltaY: deltaY, nonce: nonce)
         let request = LockWire.Message(
             type: .trackpadEvent,
             deviceID: deviceID,
@@ -314,26 +351,40 @@ final class PhoneController: ObservableObject {
             signature: LockWire.signature(for: payload, secret: pairedMac.secret),
             ok: nil,
             text: nil,
-            trackpadAction: action,
-            deltaX: limitedX,
-            deltaY: limitedY
+            trackpadAction: event.action,
+            deltaX: deltaX,
+            deltaY: deltaY
         )
 
+        isTrackpadEventInFlight = true
         client.send(request) { [weak self, weak client] result in
             guard let self, self.trackpadClient === client else { return }
+            self.isTrackpadEventInFlight = false
+
             switch result {
             case .success(let response) where response.ok == true:
-                break
+                self.sendNextTrackpadEventIfNeeded()
             case .success(let response):
-                if !self.handleAuthenticationFailure(response, for: mac) {
+                if self.handleAuthenticationFailure(response, for: mac) {
+                    self.pendingTrackpadEvents.removeAll()
+                    self.trackpadClient = nil
+                    client?.cancel()
+                } else {
                     self.trackpadStatus = response.text ?? "The Mac rejected a trackpad command."
+                    self.sendNextTrackpadEventIfNeeded()
                 }
             case .failure(let error):
+                self.pendingTrackpadEvents.removeAll()
                 self.trackpadStatus = "Trackpad disconnected: \(error.localizedDescription)"
                 self.trackpadClient = nil
                 self.isTrackpadConnected = false
             }
         }
+    }
+
+    private func resetTrackpadEventQueue() {
+        pendingTrackpadEvents.removeAll(keepingCapacity: true)
+        isTrackpadEventInFlight = false
     }
 
     private func update(results: Set<NWBrowser.Result>) {
@@ -464,7 +515,12 @@ private final class TrackpadClient {
         }
 
         connectCompletion = completion
-        let connection = NWConnection(to: endpoint, using: .tcp)
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        let connection = NWConnection(
+            to: endpoint,
+            using: NWParameters(tls: nil, tcp: tcpOptions)
+        )
         self.connection = connection
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
